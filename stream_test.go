@@ -1,10 +1,13 @@
 package xlsx
 
 import (
+	"archive/zip"
 	"bytes"
 	"fmt"
 	"io"
 	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 
 	. "gopkg.in/check.v1"
@@ -487,5 +490,106 @@ func (s *StreamSuite) TestCloseWithNothingWrittenToSheets(t *C) {
 	}
 	if !reflect.DeepEqual(actualWorkbookData, workbookData) {
 		t.Fatal("Expected workbook data to be equal")
+	}
+}
+
+// TestStreamedCellStyleIdsAreInBounds is a regression test for a bug where
+// AddSheet's cellTypeToStyleIds counter (used to predict, ahead of time, the
+// style id each streamed data cell should reference) disagreed with the real
+// cellXfs entries later written by makeXLSXSheet for the header row.
+//
+// The real registration (Col.GetStyle -> newNumFmt -> handleStyleForXLSX ->
+// addCellXf, deduped by number format, in left-to-right column order) assigns
+// the first distinct, explicitly-typed column's style index 1 (index 0 is
+// always the file's built-in blank default xf). The streaming prediction used
+// to start there+1 (predicting 2), so as soon as a sheet declared any
+// CellType via AddSheet's cellTypes argument, streamed data cells referenced a
+// style ("s" attribute) index that styles.xml never defines. That is invalid
+// OOXML: Excel reports the file needs repair, and strict readers (e.g.
+// Python's openpyxl) fail outright trying to resolve the cell's style.
+//
+// This exercises a realistic sheet mixing CellTypeDate, CellTypeString,
+// CellTypeNumeric and un-typed (nil) columns -- the combination that triggers
+// the bug -- and asserts every "s" attribute on a data cell is a valid index
+// into the sheet's cellXfs table.
+func (s *StreamSuite) TestStreamedCellStyleIdsAreInBounds(t *C) {
+	dateT := CellTypeDate
+	strT := CellTypeString
+	numT := CellTypeNumeric
+	cellTypes := []*CellType{
+		&dateT, &dateT, &strT, &strT, &strT, &numT, &numT, &strT, &dateT,
+		nil, nil, nil, nil, nil, // unstyled columns, as used for monetary values
+	}
+	headers := make([]string, len(cellTypes))
+	for i := range headers {
+		headers[i] = fmt.Sprintf("H%d", i)
+	}
+
+	var buf bytes.Buffer
+	file := NewStreamFileBuilder(&buf)
+	if err := file.AddSheet("Sheet1", headers, cellTypes); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := file.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells := make([]*SFCell, len(cellTypes))
+	for i := range cells {
+		cells[i] = SFCellString("x")
+	}
+	if err := sf.Write(cells); err != nil {
+		t.Fatal(err)
+	}
+	if err := sf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stylesXML, sheetXML string
+	for _, f := range zr.File {
+		if f.Name != "xl/styles.xml" && f.Name != "xl/worksheets/sheet1.xml" {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.Name == "xl/styles.xml" {
+			stylesXML = string(data)
+		} else {
+			sheetXML = string(data)
+		}
+	}
+	if stylesXML == "" || sheetXML == "" {
+		t.Fatal("could not find styles.xml or sheet1.xml in the generated file")
+	}
+
+	countMatch := regexp.MustCompile(`<cellXfs count="(\d+)">`).FindStringSubmatch(stylesXML)
+	if countMatch == nil {
+		t.Fatal("could not find cellXfs count in styles.xml")
+	}
+	cellXfsCount, _ := strconv.Atoi(countMatch[1])
+
+	// Only check the data row (row 2); the header row (row 1) is always
+	// written through the classic, already-correct Row/Cell path.
+	rowMatches := regexp.MustCompile(`<row r="2">(.*?)</row>`).FindStringSubmatch(sheetXML)
+	if rowMatches == nil {
+		t.Fatal("could not find data row in sheet1.xml")
+	}
+	for _, m := range regexp.MustCompile(`\bs="(\d+)"`).FindAllStringSubmatch(rowMatches[1], -1) {
+		styleIndex, _ := strconv.Atoi(m[1])
+		if styleIndex >= cellXfsCount {
+			t.Fatalf("data cell references style index %d, but styles.xml only defines %d styles (valid indices 0-%d)",
+				styleIndex, cellXfsCount, cellXfsCount-1)
+		}
 	}
 }

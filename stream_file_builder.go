@@ -67,7 +67,23 @@ func NewStreamFileBuilder(writer io.Writer) *StreamFileBuilder {
 		zipWriter:          zip.NewWriter(writer),
 		xlsxFile:           NewFile(),
 		cellTypeToStyleIds: make(map[CellType]int),
-		maxStyleId:         initMaxStyleId,
+		// AddSheet predicts each distinct CellType's real cellXfs index by
+		// incrementing maxStyleId once per newly-seen CellType, in the same
+		// left-to-right column order that makeXLSXSheet uses to actually register
+		// styles for the header row (via Col.GetStyle()+newNumFmt+addCellXf, deduped
+		// by number format). That real registration assigns the first distinct,
+		// explicitly-typed column style index 1 (index 0 is always the file's
+		// built-in blank default xf), so the prediction must start one below that,
+		// i.e. initMaxStyleId-1, not initMaxStyleId. Starting at initMaxStyleId (1)
+		// predicted a style id one past the last real cellXfs entry whenever a sheet
+		// used 1+ distinct CellTypes: the resulting cell then references a style
+		// index that doesn't exist in styles.xml (invalid OOXML — Excel flags the
+		// file as needing repair, and strict readers like openpyxl fail with
+		// IndexError/list index out of range resolving the cell's style).
+		// initMaxStyleId itself is left untouched here: TestXlsxStyleBehavior
+		// depends on it separately describing the classic (non-streaming) Sheet API,
+		// which predicts real cellXfs counts correctly already.
+		maxStyleId: initMaxStyleId - 1,
 	}
 }
 
